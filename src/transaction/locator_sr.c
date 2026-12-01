@@ -9497,8 +9497,14 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 					     &metadata_length, &recdes);
       if (error_code == NO_ERROR)
 	{
-	  if (or_unpack_mem_value ((char *) key_bytes, &key_value) == NULL)
+	  /* reading the key is not bounded by key_length, so check that it ended within it */
+	  const char *key_end = or_unpack_mem_value ((char *) key_bytes, &key_value);
+
+	  if (key_end == NULL || key_end > key_bytes + key_length)
 	    {
+	      /* do not report a key read partly or out of its bytes */
+	      pr_clear_value (&key_value);
+	      db_make_null (&key_value);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 		      "Invalid replication key value in data log.");
 	      error_code = ER_HA_GENERIC_ERROR;
@@ -9508,6 +9514,17 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	{
 	  /* a _db_serial write-back carries the value it replaced between the RK digest and the row image */
 	  error_code = locator_repl_get_prior_value (&prior_value, &recdes);
+	}
+      if (error_code == NO_ERROR && !LC_IS_FLUSH_OOS_ITEM (obj->operation)
+	  && (LC_IS_FLUSH_INSERT (obj->operation) || LC_IS_FLUSH_UPDATE (obj->operation))
+	  && !heap_recdes_has_valid_header (&recdes))
+	{
+	  /* the representation id and the MVCC header of a heap record are adjusted in place, so the record must hold
+	   * the header its own flags give. An OOS item is not a heap record. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2,
+		  (recdes.length >= OR_MVCC_MIN_HEADER_SIZE) ? OR_HEADER_SIZE (recdes.data) : OR_MVCC_MIN_HEADER_SIZE,
+		  recdes.length);
+	  error_code = ER_NET_DATASIZE_MISMATCH;
 	}
       if (error_code == NO_ERROR)
 	{
