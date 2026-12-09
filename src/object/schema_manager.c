@@ -16771,6 +16771,18 @@ sm_load_online_index (MOP classmop, const char *constraint_name)
       not_null = 1;
     }
 
+#if !defined (NDEBUG)
+  /* xbtree_load_online_index () rejects a class given twice. It also needs SCH_M_LOCK on every class, which only the
+   * server checks */
+  for (i = 1; i < n_classes; i++)
+    {
+      for (int j = 0; j < i; j++)
+	{
+	  assert (!OID_EQ (&oids[i], &oids[j]));
+	}
+    }
+#endif /* !NDEBUG */
+
   if (con->func_index_info)
     {
       error = btree_load_index (&con->index_btid, constraint_name, domain, oids, n_classes, n_attrs, attr_ids,

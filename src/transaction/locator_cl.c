@@ -4090,6 +4090,43 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
       /* Force the flushing area */
       content_size = CAST_BUFLEN (mflush->recdes.data - mflush->copy_area->mem);
       assert (content_size >= 0);
+
+#if !defined (NDEBUG)
+      {
+	/* The server rejects a copy area that does not keep these (see net_check_copyarea_objects ()): a deleted
+	 * object has no record, the other objects follow one another within the content, and the record of an
+	 * instance keeps the room its MVCC header may grow into and has the INSID flag only. */
+	INT64 end, prev_end = 0;
+
+	for (i = 0; i < mflush->mobjs->num_objs; i++)
+	  {
+	    obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+	    if (obj->operation == LC_FLUSH_DELETE)
+	      {
+		assert (obj->offset == -1 && obj->length == -1);
+		continue;
+	      }
+
+	    assert (obj->offset >= 0 && obj->length >= 0);
+	    assert (obj->offset >= prev_end);
+
+	    end = (INT64) obj->offset + obj->length;
+	    if (!OID_IS_ROOTOID (&obj->class_oid))
+	      {
+		if (LC_IS_FLUSH_INSERT (obj->operation) || LC_IS_FLUSH_UPDATE (obj->operation))
+		  {
+		    assert (obj->length >= OR_MVCC_INSERT_HEADER_SIZE);
+		    assert (OR_GET_RECORD_FLAGS (mflush->copy_area->mem + obj->offset) == OR_MVCC_FLAG_VALID_INSID);
+		  }
+		end += OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE;
+	      }
+	    assert (end <= content_size);
+
+	    prev_end = end;
+	  }
+      }
+#endif /* !NDEBUG */
+
       error_code = locator_force (mflush->copy_area, ws_Error_ignore_count, ws_Error_ignore_list, content_size);
 
       assert (error_code != ER_LC_PARTIALLY_FAILED_TO_FLUSH);

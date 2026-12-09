@@ -134,6 +134,12 @@ typedef enum
   (operation == LC_FLUSH_UPDATE || operation == LC_FLUSH_UPDATE_PRUNE \
    || operation == LC_FLUSH_UPDATE_PRUNE_VERIFY)
 
+/* The operations that xlocator_repl_force () applies. It rejects any other operation of a replicated object before
+ * it looks into the object. */
+#define LC_IS_REPL_FORCE_OPERATION(operation) \
+  (LC_IS_FLUSH_INSERT (operation) || LC_IS_FLUSH_UPDATE (operation) || (operation) == LC_FLUSH_DELETE \
+   || (operation) == LC_FLUSH_REUSE_OOS)
+
 /*
  *   Currently, classes does not have versions. So, fetching current, MVCC or
  * dirty version lead to same result when classes are fetched. However,

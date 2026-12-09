@@ -7692,6 +7692,47 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
       return NULL;
     }
 
+#if defined (SERVER_MODE)
+  /* The SCH_M_LOCK of each class is demoted to IX_LOCK and promoted back below, so the transaction must hold
+   * SCH_M_LOCK on every class, and each class once. The client locks them so before it asks for the build. In SA_MODE,
+   * lock_get_object_lock () gives X_LOCK for any object. */
+  for (cur_class = 0; cur_class < n_classes; cur_class++)
+    {
+      if (lock_get_object_lock (&class_oids[cur_class], oid_Root_class_oid) != SCH_M_LOCK)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_BAD_ARGUMENT, 2, __func__, "class lock for an online index");
+	  return NULL;
+	}
+    }
+  if (n_classes > 1)
+    {
+      OID *sorted_oids = (OID *) db_private_alloc (thread_p, sizeof (OID) * n_classes);
+      bool is_duplicated = false;
+
+      if (sorted_oids == NULL)
+	{
+	  /* the error is set */
+	  return NULL;
+	}
+      memcpy (sorted_oids, class_oids, sizeof (OID) * n_classes);
+      qsort (sorted_oids, n_classes, sizeof (OID), oid_compare);
+      for (cur_class = 1; cur_class < n_classes; cur_class++)
+	{
+	  if (OID_EQ (&sorted_oids[cur_class - 1], &sorted_oids[cur_class]))
+	    {
+	      is_duplicated = true;
+	      break;
+	    }
+	}
+      db_private_free_and_init (thread_p, sorted_oids);
+      if (is_duplicated)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_BAD_ARGUMENT, 2, __func__, "class lock for an online index");
+	  return NULL;
+	}
+    }
+#endif /* SERVER_MODE */
+
   btid_int.sys_btid = btid;
   btid_int.unique_pk = unique_pk;
 

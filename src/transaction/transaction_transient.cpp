@@ -184,6 +184,15 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
       return ER_ES_INVALID_PATH;
     }
 
+  /* a LOB added as deleted keeps the locator of its row (see elo_delete ()), which is only looked up by its key.
+   * A locator of another state is made by the server, and a partial rollback may rename a file back to it, which
+   * needs its meta part before the key */
+  if (state != LOB_TRANSIENT_DELETED && !lob_locator_is_valid (locator))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
+
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
   if (tdes == NULL)
@@ -265,6 +274,14 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
       return ER_ES_INVALID_PATH;
     }
 
+  /* new_locator is NULL when the LOB is deleted (see elo_delete ()). Otherwise it is kept as the locator, and a
+   * partial rollback may rename a file back to it, which needs its meta part before the key */
+  if (new_locator != NULL && !lob_locator_is_valid (new_locator))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, new_locator);
+      return ER_ES_INVALID_PATH;
+    }
+
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
   if (tdes == NULL)
@@ -280,6 +297,14 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
   if (entry != NULL)
     {
       LOG_LSA last_lsa;
+
+      if (new_locator != NULL && !lob_locator_is_valid (entry->top->locator))
+	{
+	  /* a partial rollback renames the file back to the current locator (see tx_lob_locator_clear ()), which needs
+	   * its meta part. Only a LOB added as deleted may keep a locator without one, and it is never renamed */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, entry->top->locator);
+	  return ER_ES_INVALID_PATH;
+	}
 
       last_lsa = LSA_GE (&tdes->savept_lsa, &tdes->topop_lsa) ? tdes->savept_lsa : tdes->topop_lsa;
 
