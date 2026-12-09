@@ -185,10 +185,12 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
     }
 
   /* a LOB added as deleted keeps the locator of its row (see elo_delete ()), which is only looked up by its key.
-   * A locator of another state is made by the server, and a partial rollback may rename a file back to it */
-  if (state != LOB_TRANSIENT_DELETED)
+   * A locator of another state is made by the server, and a partial rollback may rename a file back to it, which
+   * needs its meta part before the key */
+  if (state != LOB_TRANSIENT_DELETED && !lob_locator_is_valid (locator))
     {
-      assert (lob_locator_is_valid (locator));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
     }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
@@ -269,6 +271,14 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
   if (lob_locator_key (locator) == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
+
+  /* new_locator is NULL when the LOB is deleted (see elo_delete ()). Otherwise it is kept as the locator, and a
+   * partial rollback may rename a file back to it, which needs its meta part before the key */
+  if (new_locator != NULL && !lob_locator_is_valid (new_locator))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, new_locator);
       return ER_ES_INVALID_PATH;
     }
 
