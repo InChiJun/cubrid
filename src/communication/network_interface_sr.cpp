@@ -105,6 +105,12 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+/* a lock mode from the client must be read as an int and checked with net_check_lock_mode () before it is used as
+ * LOCK, as or_unpack_lock () does not check it */
+#if defined (__GNUC__)
+#pragma GCC poison or_unpack_lock
+#endif
+
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
@@ -153,19 +159,18 @@ static void set_tdes_query_exec_info (int tran_index, char *sql_user_text);
 static bool net_check_request_remaining (const char *request, int reqlen, const char *ptr, INT64 size);
 static bool net_check_request_count (const char *request, int reqlen, const char *ptr, int count, int max_count,
 				     int min_item_size, int item_align);
-static bool net_check_packed_lockset (const char *packed, int packed_size);
-static bool net_check_packed_lockhint (const char *packed, int packed_size);
+static bool net_check_packed_lockset (const char *packed, int packed_size, const char *where);
+static bool net_check_packed_lockhint (const char *packed, int packed_size, const char *where);
 static bool net_check_packed_oid_set (const char *request, int reqlen, const char *ptr);
 static bool net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size,
 				      int extra_size_per_obj);
 static bool net_check_copyarea_objects (LC_COPYAREA *copy_area, int content_size, bool is_repl);
-static bool net_check_lock_mode (int lock, int min_lock, const char *where);
-static bool net_check_request_string (const char *request, int reqlen, const char *ptr);
+static bool net_check_lock_mode (int lock, bool allow_na, const char *where);
+static char *net_unpack_string_bounded (char *ptr, char *request, int reqlen, char **string);
 static int net_compare_int (const void *a, const void *b);
 static bool net_check_unique_attr_ids (THREAD_ENTRY *thread_p, const int *attr_ids, int n_attrs);
 static bool net_check_lob_locator_length (const char *locator);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
-static char *cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string);
 
 /*
  * stran_server_commit_internal - commit transaction on server.
@@ -771,7 +776,7 @@ slocator_fetch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
   ptr = or_unpack_int (ptr, &prefetch);
 
   copy_area = NULL;
-  if (net_check_lock_mode (lock, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock, false, __func__))
     {
       success =
 	      xlocator_fetch (thread_p, &oid, chn, (LOCK) lock, (LC_FETCH_VERSION_TYPE) fetch_version_type,
@@ -879,7 +884,7 @@ slocator_get_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   ptr = or_unpack_int (ptr, &prefetching);
 
   copy_area = NULL;
-  if (net_check_lock_mode (lock, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock, false, __func__))
     {
       success = xlocator_get_class (thread_p, &class_oid, class_chn, &oid, (LOCK) lock, prefetching, &copy_area);
     }
@@ -1016,7 +1021,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     }
 
   copy_area = NULL;
-  if (net_check_lock_mode (lock_value, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock_value, false, __func__))
     {
       lock = (LOCK) lock_value;
       success =
@@ -1151,7 +1156,7 @@ slocator_does_exist (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_int (ptr, &prefetch);
 
   copy_area = NULL;
-  if (net_check_lock_mode (lock, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock, false, __func__))
     {
       doesexist =
 	      xlocator_does_exist (thread_p, &oid, chn, (LOCK) lock, (LC_FETCH_VERSION_TYPE) fetch_version_type,
@@ -1557,47 +1562,47 @@ net_check_copyarea_objects (LC_COPYAREA *copy_area, int content_size, bool is_re
 }
 
 /*
- * net_check_request_string - check a string that the client packed with or_pack_string ()
+ * net_unpack_string_bounded - unpack a string that the client packed with or_pack_string (), within the request
  *
- * return: true if the string can be unpacked within the request, false otherwise (the error is set)
+ * return: position after the string, or NULL if the string cannot be unpacked within the request (the error is set)
  *
+ *   ptr(in): current read position in the request buffer, where the length of the string starts
  *   request(in): start of the request buffer
  *   reqlen(in): length of the request buffer
- *   ptr(in): current read position in the request buffer, where the length of the string starts
+ *   string(out): the string in the request, or NULL for a NULL string
  *
  * NOTE: or_unpack_string_nocopy () trusts the length of the string. The length is -1 for a NULL string, otherwise a
  *       multiple of OR_INT_SIZE that covers the string and its NUL, so the string must end within its length and the
- *       length must lie within the request. Whether a NULL string is valid depends on the request, so the caller
- *       checks it after unpacking the string.
+ *       length must lie within the request. Without the NUL, every strlen () or strcmp () on the string would read
+ *       past the request. Whether a NULL string is valid depends on the request, so the caller checks it.
  */
-static bool
-net_check_request_string (const char *request, int reqlen, const char *ptr)
+static char *
+net_unpack_string_bounded (char *ptr, char *request, int reqlen, char **string)
 {
   INT64 remain;
   int declared_len;
+  const char *after_len;
 
   if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE))
     {
-      return false;
+      return NULL;
     }
 
   declared_len = OR_GET_INT (ptr);
-  if (declared_len == -1)
+  if (declared_len != -1)
     {
-      return true;
+      after_len = ptr + OR_INT_SIZE;
+      remain = (INT64) reqlen - (INT64) ((UINTPTR) after_len - (UINTPTR) request);
+      if (declared_len < OR_INT_SIZE || declared_len > remain || declared_len % OR_INT_SIZE != 0
+	  || memchr (after_len, '\0', declared_len) == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, declared_len,
+		  (int) MIN (MAX (remain, 0), INT_MAX));
+	  return NULL;
+	}
     }
 
-  ptr += OR_INT_SIZE;
-  remain = (INT64) reqlen - (INT64) ((UINTPTR) ptr - (UINTPTR) request);
-  if (declared_len < OR_INT_SIZE || declared_len > remain || declared_len % OR_INT_SIZE != 0
-      || memchr (ptr, '\0', declared_len) == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, declared_len,
-	      (int) MIN (MAX (remain, 0), INT_MAX));
-      return false;
-    }
-
-  return true;
+  return or_unpack_string_nocopy (ptr, string);
 }
 
 /*
@@ -1694,7 +1699,7 @@ net_check_lob_locator_length (const char *locator)
  * return: true if the lock mode is valid, false otherwise (the error is set)
  *
  *   lock(in): lock mode received as an int, before it is converted to LOCK
- *   min_lock(in): NULL_LOCK, or NA_LOCK if the request may also carry NA_LOCK
+ *   allow_na(in): true if the request may also carry NA_LOCK
  *   where(in): name of the request handler, for the error message
  *
  * NOTE: The lock manager indexes lock_Conv and lock_Comp with the lock mode, so it must be one of the lock modes.
@@ -1702,11 +1707,9 @@ net_check_lob_locator_length (const char *locator)
  *       a class not to be locked (see pt_add_lock_class ()) and that a lockset without objects and classes may carry.
  */
 static bool
-net_check_lock_mode (int lock, int min_lock, const char *where)
+net_check_lock_mode (int lock, bool allow_na, const char *where)
 {
-  assert (min_lock == NULL_LOCK || min_lock == NA_LOCK);
-
-  if ((lock < NULL_LOCK && ! (lock == NA_LOCK && min_lock == NA_LOCK)) || lock >= LOCK_COUNT)
+  if ((lock < NULL_LOCK && ! (lock == NA_LOCK && allow_na)) || lock >= LOCK_COUNT)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_BAD_ARGUMENT, 2, where, "bad lock mode");
       return false;
@@ -1722,6 +1725,7 @@ net_check_lock_mode (int lock, int min_lock, const char *where)
  *
  *   packed(in): packed lockset received from the client
  *   packed_size(in): size of the packed lockset
+ *   where(in): name of the request handler, for the error message
  *
  * NOTE: locator_allocate_and_unpack_lockset () allocates the lockset for max_reqobjs objects and classes, then unpacks
  *       num_classes_of_reqobjs classes and num_reqobjs objects into it. Check that they fit in the lockset and in the
@@ -1729,14 +1733,14 @@ net_check_lock_mode (int lock, int min_lock, const char *where)
  *       the processed counts and looks up the class of each object by class_index, so check them too.
  */
 static bool
-net_check_packed_lockset (const char *packed, int packed_size)
+net_check_packed_lockset (const char *packed, int packed_size, const char *where)
 {
   /* locator_allocate_lockset () computes the size of the lockset in int */
   const int max_reqobjs_limit =
 	  (int) ((INT_MAX - sizeof (LC_LOCKSET)) / (sizeof (LC_LOCKSET_CLASSOF) + sizeof (LC_LOCKSET_REQOBJ)));
   int max_reqobjs, num_reqobjs, num_reqobjs_processed, num_classes, num_classes_processed;
   int class_index, num_unknown_classes;
-  int min_lock;
+  bool allow_na;
   const char *ptr;
   int i;
 
@@ -1823,9 +1827,9 @@ net_check_packed_lockset (const char *packed, int packed_size)
 
   /* The lock modes requested for the objects and their classes, checked after the shape of the lockset. The lock
    * manager takes them for every object and class, so only a lockset without any may carry NA_LOCK. */
-  min_lock = (num_reqobjs == 0 && num_classes == 0) ? NA_LOCK : NULL_LOCK;
-  if (!net_check_lock_mode (OR_GET_INT (packed + OR_INT_SIZE * 4), min_lock, "slocator_fetch_lockset")
-      || !net_check_lock_mode (OR_GET_INT (packed + OR_INT_SIZE * 5), min_lock, "slocator_fetch_lockset"))
+  allow_na = (num_reqobjs == 0 && num_classes == 0);
+  if (!net_check_lock_mode (OR_GET_INT (packed + OR_INT_SIZE * 4), allow_na, where)
+      || !net_check_lock_mode (OR_GET_INT (packed + OR_INT_SIZE * 5), allow_na, where))
     {
       return false;
     }
@@ -1840,6 +1844,7 @@ net_check_packed_lockset (const char *packed, int packed_size)
  *
  *   packed(in): packed lockhint received from the client
  *   packed_size(in): size of the packed lockhint
+ *   where(in): name of the request handler, for the error message
  *
  * NOTE: locator_allocate_and_unpack_lockhint () allocates the lockhint for max_classes classes, then unpacks
  *       num_classes classes into it. Check that they fit in the lockhint and in the packed lockhint, and that the
@@ -1847,7 +1852,7 @@ net_check_packed_lockset (const char *packed, int packed_size)
  *       num_classes_processed, so check it too.
  */
 static bool
-net_check_packed_lockhint (const char *packed, int packed_size)
+net_check_packed_lockhint (const char *packed, int packed_size, const char *where)
 {
   /* locator_allocate_lockhint () computes the size of the lockhint in int */
   const int max_classes_limit = (int) ((INT_MAX - sizeof (LC_LOCKHINT)) / sizeof (LC_LOCKHINT_CLASS));
@@ -1896,8 +1901,7 @@ net_check_packed_lockhint (const char *packed, int packed_size)
   ptr = packed + OR_INT_SIZE * 4;
   for (i = 0; i < num_classes; i++)
     {
-      if (!net_check_lock_mode (OR_GET_INT (ptr + OR_OID_SIZE + OR_INT_SIZE), NULL_LOCK,
-				"slocator_fetch_lockhint_classes"))
+      if (!net_check_lock_mode (OR_GET_INT (ptr + OR_OID_SIZE + OR_INT_SIZE), false, where))
 	{
 	  return false;
 	}
@@ -2391,7 +2395,7 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
     }
 
   /* packed_size is now the size that was actually received */
-  if (!net_check_packed_lockset (packed, packed_size))
+  if (!net_check_packed_lockset (packed, packed_size, __func__))
     {
       if (packed != NULL)
 	{
@@ -2560,7 +2564,7 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
   lockset = NULL;
   copy_area = NULL;
 
-  if (net_check_lock_mode (lock, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock, false, __func__))
     {
       success =
 	      xlocator_fetch_all_reference_lockset (thread_p, &oid, chn, &class_oid, class_chn, (LOCK) lock,
@@ -2676,12 +2680,12 @@ slocator_find_class_oid (THREAD_ENTRY *thread_p, unsigned int rid, char *request
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_OID_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  if (!net_check_request_string (request, reqlen, request))
+  ptr = net_unpack_string_bounded (request, request, reqlen, &classname);
+  if (ptr == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  ptr = or_unpack_string_nocopy (request, &classname);
 
   /* class_oid and lock follow the string */
   if (!net_check_request_remaining (request, reqlen, ptr, OR_OID_SIZE + OR_INT_SIZE))
@@ -2697,7 +2701,7 @@ slocator_find_class_oid (THREAD_ENTRY *thread_p, unsigned int rid, char *request
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       found = LC_CLASSNAME_ERROR;
     }
-  else if (!net_check_lock_mode (lock, NULL_LOCK, __func__))
+  else if (!net_check_lock_mode (lock, false, __func__))
     {
       found = LC_CLASSNAME_ERROR;
     }
@@ -2805,12 +2809,11 @@ slocator_get_reserved_class_name_oid (THREAD_ENTRY *thread_p, unsigned int rid, 
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   int error = NO_ERROR;
 
-  if (!net_check_request_string (request, reqlen, request))
+  if (net_unpack_string_bounded (request, request, reqlen, &classname) == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  (void) or_unpack_string_nocopy (request, &classname);
 
   if (classname == NULL)
     {
@@ -3476,12 +3479,11 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *ptr;
 
   /* the reply has no room for an error, so reject the request */
-  if (!net_check_request_string (request, reqlen, request))
+  if (net_unpack_string_bounded (request, request, reqlen, &locator) == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  (void) or_unpack_string_nocopy (request, &locator);
 
   /* a locator that is not found is copied into real_locator below */
   if (!net_check_lob_locator_length (locator))
@@ -3530,12 +3532,12 @@ slog_add_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  if (!net_check_request_string (request, reqlen, request))
+  ptr = net_unpack_string_bounded (request, request, reqlen, &locator);
+  if (ptr == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  ptr = or_unpack_string_nocopy (request, &locator);
   if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -3582,18 +3584,18 @@ slog_change_state_of_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  if (!net_check_request_string (request, reqlen, request))
+  ptr = net_unpack_string_bounded (request, request, reqlen, &locator);
+  if (ptr == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  ptr = or_unpack_string_nocopy (request, &locator);
-  if (!net_check_request_string (request, reqlen, ptr))
+  ptr = net_unpack_string_bounded (ptr, request, reqlen, &new_locator);
+  if (ptr == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  ptr = or_unpack_string_nocopy (ptr, &new_locator);
   if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -3641,12 +3643,12 @@ slog_drop_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  if (!net_check_request_string (request, reqlen, request))
+  ptr = net_unpack_string_bounded (request, request, reqlen, &locator);
+  if (ptr == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  ptr = or_unpack_string_nocopy (request, &locator);
 
   if (!net_check_lob_locator_length (locator))
     {
@@ -3698,7 +3700,7 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       ptr = or_unpack_oid (ptr, &classoid);
       ptr = or_unpack_oid (ptr, &oid);
 
-      if (cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &stmt_text) == NULL)
+      if (net_unpack_string_bounded (ptr, request, reqlen, &stmt_text) == NULL)
 	{
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  return;
@@ -4982,7 +4984,7 @@ stran_lock_rep_read (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = request;
   ptr = or_unpack_int (ptr, &lock_rr_tran);
 
-  if (net_check_lock_mode (lock_rr_tran, NULL_LOCK, __func__))
+  if (net_check_lock_mode (lock_rr_tran, false, __func__))
     {
       success = xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran);
     }
@@ -8083,12 +8085,11 @@ sqmgr_drop_query_plans_by_sha1 (THREAD_ENTRY *thread_p, unsigned int rid, char *
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
-  if (!net_check_request_string (request, reqlen, request))
+  if (net_unpack_string_bounded (request, request, reqlen, &sha1) == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-  or_unpack_string_nocopy (request, &sha1);
 
   if (sha1 == NULL)
     {
@@ -8935,7 +8936,7 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_unpack_int (ptr, &lock_rr_tran);
 
   /* lock_rr_tran is used below even if the classes are not found, so reject the request */
-  if (!net_check_lock_mode (lock_rr_tran, NULL_LOCK, __func__))
+  if (!net_check_lock_mode (lock_rr_tran, false, __func__))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -8966,13 +8967,13 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	{
 	  /* a NULL class name is skipped by xlocator_find_lockhint_class_oids (). The name is followed by a lock, three
 	   * ints and an OID */
-	  if (!net_check_request_string (request, reqlen, ptr))
+	  ptr = net_unpack_string_bounded (ptr, request, reqlen, &many_classnames[i]);
+	  if (ptr == NULL)
 	    {
 	      db_private_free_and_init (thread_p, malloc_area);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
 	      return;
 	    }
-	  ptr = or_unpack_string_nocopy (ptr, &many_classnames[i]);
 	  if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE * 4 + OR_OID_SIZE))
 	    {
 	      db_private_free_and_init (thread_p, malloc_area);
@@ -8984,7 +8985,7 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	  ptr = or_unpack_int (ptr, (int *) &many_flags[i]);
 	  /* NA_LOCK only for a class not to be locked (see pt_add_lock_class ()), as a class to be locked is locked
 	   * with its lock */
-	  if (!net_check_lock_mode (class_lock, (many_flags[i] & LC_PREF_FLAG_LOCK) ? NULL_LOCK : NA_LOCK, __func__))
+	  if (!net_check_lock_mode (class_lock, !(many_flags[i] & LC_PREF_FLAG_LOCK), __func__))
 	    {
 	      db_private_free_and_init (thread_p, malloc_area);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -9131,7 +9132,7 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
     }
 
   /* packed_size is now the size that was actually received */
-  if (!net_check_packed_lockhint (packed, packed_size))
+  if (!net_check_packed_lockhint (packed, packed_size, __func__))
     {
       if (packed != NULL)
 	{
@@ -11825,7 +11826,7 @@ slogin_user (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *username = NULL;
 
-  if (request == NULL || cdc_flashback_unpack_bounded_string (request, request, reqlen, &username) == NULL
+  if (request == NULL || net_unpack_string_bounded (request, request, reqlen, &username) == NULL
       || username == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -13377,35 +13378,6 @@ smethod_invoke_fold_constants (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   while (0)
 
 /*
- * cdc_flashback_unpack_bounded_string () - unpack a length-prefixed string,
- *   rejecting a length that would read past the request or misalign later unpacks.
- *   return: advanced pointer on success, NULL if the length is out of range.
- *   ptr (in)         : position at the length prefix
- *   request (in)     : start of the request buffer
- *   reqlen (in)      : total request length
- *   out_string (out) : set on success
- *
- * or_unpack_string_nocopy() trusts its length prefix unconditionally; a
- * legitimate peer's length is always -1 or a multiple of OR_INT_SIZE, so
- * require that here too.
- */
-static char *
-cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string)
-{
-  /* or_pack_string() always NUL-terminates before padding to declared_len, so a
-   * legitimate peer's string always has a NUL within its own declared span; a
-   * crafted one without it would let every downstream strlen()/strcmp() consumer
-   * (and, on the classname-not-found error path, the byte count sent back to the
-   * client) run past this buffer into adjacent heap memory. */
-  if (!net_check_request_string (request, reqlen, ptr))
-    {
-      return NULL;
-    }
-
-  return or_unpack_string_nocopy (ptr, out_string);
-}
-
-/*
  * cdc_auth_make_response () - digest that answers a CDC challenge.
  *   return: NO_ERROR, or an error from the hash function.
  *   thread_p (in):
@@ -13541,7 +13513,7 @@ scdc_auth_challenge (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   bool is_dba = false;
   int scheme = 0;
 
-  if (request == NULL || cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) == NULL
+  if (request == NULL || net_unpack_string_bounded (request, request, reqlen, &user_name) == NULL
       || user_name == NULL || strlen (user_name) >= DB_MAX_USER_LENGTH)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, OR_INT_SIZE, reqlen);
@@ -13631,14 +13603,14 @@ scdc_auth_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   int error_code = ER_AU_AUTHORIZATION_FAILURE;
 
   /* request: user | nonce | issued_at | tag | answer */
-  ptr = (request != NULL) ? cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) : NULL;
-  ptr = (ptr != NULL) ? cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &nonce) : NULL;
+  ptr = (request != NULL) ? net_unpack_string_bounded (request, request, reqlen, &user_name) : NULL;
+  ptr = (ptr != NULL) ? net_unpack_string_bounded (ptr, request, reqlen, &nonce) : NULL;
   /* or_unpack_int64 () aligns first, so check the room from the aligned position */
   if (ptr != NULL && reqlen - (int) (PTR_ALIGN (ptr, MAX_ALIGNMENT) - request) >= OR_BIGINT_SIZE)
     {
       ptr = or_unpack_int64 (ptr, &issued_at);
-      ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &tag);
-      ptr = (ptr != NULL) ? cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &answer) : NULL;
+      ptr = net_unpack_string_bounded (ptr, request, reqlen, &tag);
+      ptr = (ptr != NULL) ? net_unpack_string_bounded (ptr, request, reqlen, &answer) : NULL;
     }
   else
     {
@@ -13742,7 +13714,7 @@ sau_challenge (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   bool is_dba = false, is_loginable = true;
   int scheme = 0, error;
 
-  if (request == NULL || cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) == NULL
+  if (request == NULL || net_unpack_string_bounded (request, request, reqlen, &user_name) == NULL
       || user_name == NULL || strlen (user_name) >= DB_MAX_USER_LENGTH)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, OR_INT_SIZE, reqlen);
@@ -13824,14 +13796,14 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
   css_set_auth_proof (thread_p->conn_entry, NULL, false);
 
   /* request: user | nonce | issued_at | tag | answer */
-  ptr = (request != NULL) ? cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) : NULL;
-  ptr = (ptr != NULL) ? cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &nonce) : NULL;
+  ptr = (request != NULL) ? net_unpack_string_bounded (request, request, reqlen, &user_name) : NULL;
+  ptr = (ptr != NULL) ? net_unpack_string_bounded (ptr, request, reqlen, &nonce) : NULL;
   /* or_unpack_int64 () aligns first, so check the room from the aligned position */
   if (ptr != NULL && reqlen - (int) (PTR_ALIGN (ptr, MAX_ALIGNMENT) - request) >= OR_BIGINT_SIZE)
     {
       ptr = or_unpack_int64 (ptr, &issued_at);
-      ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &tag);
-      ptr = (ptr != NULL) ? cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &answer) : NULL;
+      ptr = net_unpack_string_bounded (ptr, request, reqlen, &tag);
+      ptr = (ptr != NULL) ? net_unpack_string_bounded (ptr, request, reqlen, &answer) : NULL;
     }
   else
     {
@@ -13908,7 +13880,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       goto error;
     }
 
-  ptr = cdc_flashback_unpack_bounded_string (request, request, reqlen, &cdc_db_user);
+  ptr = net_unpack_string_bounded (request, request, reqlen, &cdc_db_user);
   if (ptr == NULL || cdc_db_user == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 0, -1);
@@ -13954,7 +13926,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
       for (int i = 0; i < num_extraction_user; i++)
 	{
-	  ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &dummy_user);
+	  ptr = net_unpack_string_bounded (ptr, request, reqlen, &dummy_user);
 	  if (ptr == NULL || dummy_user == NULL)
 	    {
 	      /* NULL covers both an out-of-range length and a declared-NULL (-1)
@@ -14460,7 +14432,7 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
     {
       OID classoid = OID_INITIALIZER;
 
-      ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &classname);
+      ptr = net_unpack_string_bounded (ptr, request, reqlen, &classname);
       if (ptr == NULL || classname == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 0, -1);
@@ -14479,7 +14451,7 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       context.classoids.emplace_back (classoid);
     }
 
-  ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &context.user);
+  ptr = net_unpack_string_bounded (ptr, request, reqlen, &context.user);
   if (ptr == NULL || context.user == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 0, -1);
@@ -14704,7 +14676,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
     }
 
   ptr = or_unpack_int (request, &context.trid);
-  ptr = cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &context.user);
+  ptr = net_unpack_string_bounded (ptr, request, reqlen, &context.user);
   if (ptr == NULL || context.user == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 0, -1);
