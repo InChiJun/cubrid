@@ -10339,9 +10339,8 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 #endif
 
   /* The value may come from a client request (NET_SERVER_PRM_SET_PARAMETERS). Reject NULL before it replaces the
-   * global value and reaches strlen () below. TIMEZONE is not checked here because it calls no strlen () on this
-   * path in SERVER_MODE, so a NULL there does not crash today. */
-  if (prm->id == PRM_ID_SERVER_TIMEZONE && value.str == NULL)
+   * global value and reaches strlen () below. */
+  if (sysprm_is_required_string (prm->id) && value.str == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm->name);
       return PRM_ERR_BAD_VALUE;
@@ -12523,9 +12522,9 @@ sysprm_packed_session_parameters_length (SESSION_PARAM * session_parameters, int
 }
 
 /*
- * sysprm_is_required_string () - check whether a string session parameter must not get a NULL session value.
+ * sysprm_is_required_string () - check whether a string parameter must not get a NULL value.
  *
- * return  : true if the session value of the parameter must not be NULL
+ * return  : true if the value of the parameter must not be NULL
  * id (in) : parameter id
  *
  * NOTE: readers of these values call strlen () on them without a NULL check.
@@ -12533,7 +12532,7 @@ sysprm_packed_session_parameters_length (SESSION_PARAM * session_parameters, int
 static bool
 sysprm_is_required_string (PARAM_ID id)
 {
-  return id == PRM_ID_TIMEZONE;
+  return id == PRM_ID_TIMEZONE || id == PRM_ID_SERVER_TIMEZONE;
 }
 
 /*
