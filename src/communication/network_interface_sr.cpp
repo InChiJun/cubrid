@@ -5748,7 +5748,6 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
   int ib_thread_count = 0;
   int no_logging_index = 0;
   size_t tail_offset;
-  bool online_lock_rejected = false;
 
   if (!net_check_request_remaining (request, reqlen, request, OR_BTID_ALIGNED_SIZE + OR_INT_SIZE))
     {
@@ -5934,46 +5933,6 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 
   if (index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
-      /* An online index build demotes the SCH_M_LOCK of each class to IX_LOCK and promotes it back, so the
-       * transaction must hold SCH_M_LOCK on every class, and each class once. The client locks them so before it
-       * asks for the build. */
-      for (int i = 0; i < n_classes; i++)
-	{
-	  if (lock_get_object_lock (&class_oids[i], oid_Root_class_oid) != SCH_M_LOCK)
-	    {
-	      online_lock_rejected = true;
-	      break;
-	    }
-	}
-      if (!online_lock_rejected && n_classes > 1)
-	{
-	  OID *sorted_oids = (OID *) db_private_alloc (thread_p, sizeof (OID) * n_classes);
-
-	  if (sorted_oids == NULL)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	      goto end;
-	    }
-	  memcpy (sorted_oids, class_oids, sizeof (OID) * n_classes);
-	  qsort (sorted_oids, n_classes, sizeof (OID), oid_compare);
-	  for (int i = 1; i < n_classes; i++)
-	    {
-	      if (OID_EQ (&sorted_oids[i - 1], &sorted_oids[i]))
-		{
-		  online_lock_rejected = true;
-		  break;
-		}
-	    }
-	  db_private_free_and_init (thread_p, sorted_oids);
-	}
-      if (online_lock_rejected)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_BAD_ARGUMENT, 2, __func__,
-		  "class lock for an online index");
-	  (void) return_error_to_client (thread_p, rid);
-	  goto end;
-	}
-
       return_btid =
 	      xbtree_load_online_index (thread_p, &btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 					attr_prefix_lengths, hfids, unique_pk, not_null_flag, &fk_refcls_oid,
@@ -6016,8 +5975,9 @@ end:
       LOCK cls_lock = lock_get_object_lock (&class_oids[0], oid_Root_class_oid);
 
       // in case of shutdown, index loader might be interrupted and got error
-      // otherwise, it should restore SCH_M_LOCK, unless the request was rejected for the locks it held
-      assert ((err != NO_ERROR && (css_is_shutdowning_server () || online_lock_rejected))
+      // otherwise, it should restore SCH_M_LOCK, unless it rejected the request for the locks it held before it
+      // demoted them (ER_LK_BAD_ARGUMENT)
+      assert ((err != NO_ERROR && (css_is_shutdowning_server () || err == ER_LK_BAD_ARGUMENT))
 	      || cls_lock == SCH_M_LOCK);
       ptr = or_pack_int (ptr, (int) cls_lock);
     }
