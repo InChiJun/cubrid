@@ -3686,10 +3686,11 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   /* CAS and Server are able to have different parameter value, when broker restarted with changed parameter value */
   if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1)
     {
+      /* a request that does not hold what the client packs is not from a valid client, so reject it */
       if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 2 + OR_OID_SIZE * 2))
 	{
-	  success = er_errid ();
-	  goto end;
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  return;
 	}
       ptr = or_unpack_int (request, &ddl_type);
       ptr = or_unpack_int (ptr, &obj_type);
@@ -3699,9 +3700,8 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 
       if (cdc_flashback_unpack_bounded_string (ptr, request, reqlen, &stmt_text) == NULL)
 	{
-	  /* the error is set */
-	  success = er_errid ();
-	  goto end;
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  return;
 	}
       if (stmt_text == NULL)
 	{
@@ -8964,7 +8964,21 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
       for (i = 0; i < num_classes; i++)
 	{
+	  /* a NULL class name is skipped by xlocator_find_lockhint_class_oids (). The name is followed by a lock, three
+	   * ints and an OID */
+	  if (!net_check_request_string (request, reqlen, ptr))
+	    {
+	      db_private_free_and_init (thread_p, malloc_area);
+	      css_send_abort_to_client (thread_p->conn_entry, rid);
+	      return;
+	    }
 	  ptr = or_unpack_string_nocopy (ptr, &many_classnames[i]);
+	  if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE * 4 + OR_OID_SIZE))
+	    {
+	      db_private_free_and_init (thread_p, malloc_area);
+	      css_send_abort_to_client (thread_p->conn_entry, rid);
+	      return;
+	    }
 	  ptr = or_unpack_int (ptr, &class_lock);
 	  ptr = or_unpack_int (ptr, &many_need_subclasses[i]);
 	  ptr = or_unpack_int (ptr, (int *) &many_flags[i]);
