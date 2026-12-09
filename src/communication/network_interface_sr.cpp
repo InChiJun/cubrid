@@ -1455,9 +1455,8 @@ net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size, 
  *         must start after it. An inserted or updated instance carries at least the header the client writes
  *         (OR_MVCC_INSERT_HEADER_SIZE), which the server adjusts in place.
  *       - LC_REPL_FORCE: Every object carries its key value, its prior value if LC_ONEOBJ_HAS_PRIOR_VALUE is set,
- *         and its record if any. xlocator_repl_force ()
- *         writes the representation id into the record of any operation other than a deletion before it rejects an
- *         unknown operation, so only the operations the log applier sends are accepted.
+ *         and its record if any. xlocator_repl_force () rejects an unknown operation of an object
+ *         (LC_IS_REPL_FORCE_OPERATION ()) before it looks into the object.
  *       The sums are computed in INT64 so that they do not overflow.
  */
 static bool
@@ -1475,27 +1474,7 @@ net_check_copyarea_objects (LC_COPYAREA *copy_area, int content_size, bool is_re
       obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mobjs, i);
       operation = (int) obj->operation;
 
-      if (is_repl)
-	{
-	  switch (operation)
-	    {
-	    case LC_FLUSH_INSERT:
-	    case LC_FLUSH_INSERT_PRUNE:
-	    case LC_FLUSH_INSERT_PRUNE_VERIFY:
-	    case LC_FLUSH_INSERT_OOS:
-	    case LC_FLUSH_DELETE:
-	    case LC_FLUSH_UPDATE:
-	    case LC_FLUSH_UPDATE_PRUNE:
-	    case LC_FLUSH_UPDATE_PRUNE_VERIFY:
-	    case LC_FLUSH_REUSE_OOS:
-	      break;
-	    default:
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_BADFORCE_OPERATION, 4, operation, obj->oid.volid,
-		      obj->oid.pageid, obj->oid.slotid);
-	      return false;
-	    }
-	}
-      else if (operation == LC_FLUSH_DELETE)
+      if (!is_repl && operation == LC_FLUSH_DELETE)
 	{
 	  if (obj->offset != -1 || obj->length != -1)
 	    {

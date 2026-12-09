@@ -9493,8 +9493,19 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  goto exit_on_error;
 	}
 
-      error_code = locator_repl_get_payload (force_area, obj, &key_bytes, &key_length, &metadata,
-					     &metadata_length, &recdes);
+      if (!LC_IS_REPL_FORCE_OPERATION (obj->operation))
+	{
+	  /* locator_repl_prepare_force () writes the representation id into the record, so reject an operation that
+	   * is not applied below before it */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_BADFORCE_OPERATION, 4, obj->operation, obj->oid.volid,
+		  obj->oid.pageid, obj->oid.slotid);
+	  error_code = ER_LC_BADFORCE_OPERATION;
+	}
+      else
+	{
+	  error_code = locator_repl_get_payload (force_area, obj, &key_bytes, &key_length, &metadata,
+						 &metadata_length, &recdes);
+	}
       if (error_code == NO_ERROR)
 	{
 	  /* reading the key is not bounded by key_length, so check that it ended within it */
