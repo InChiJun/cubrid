@@ -12787,7 +12787,7 @@ void
 sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   packing_unpacker unpacker (request, (size_t) reqlen);
-  cubload::batch *batch = NULL;
+  std::unique_ptr<cubload::batch> batch;
   load_status status;
   packing_packer packer;
   cubmem::extensible_block eb;
@@ -12799,19 +12799,18 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   unpacker.unpack_bool (use_temp_batch);
   if (!use_temp_batch)
     {
-      batch = new cubload::batch ();
+      batch.reset (new cubload::batch ());
       batch->unpack (unpacker);
     }
 
   bool is_batch_accepted = false;
-  bool is_batch_taken = false;
   load_session *session = NULL;
 
   int error_code = session_get_load_session (thread_p, session);
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
-      error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, is_batch_taken, status);
+      error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, status);
 
       packer.set_buffer_and_pack_all (eb, status);
 
@@ -12827,12 +12826,6 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
 
       return_error_to_client (thread_p, rid);
-    }
-
-  if (batch != NULL && !is_batch_taken)
-    {
-      delete batch;
-      batch = NULL;
     }
 
   OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;

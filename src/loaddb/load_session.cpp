@@ -577,11 +577,9 @@ namespace cubload
   }
 
   int
-  session::load_batch (cubthread::entry &thread_ref, const batch *batch, bool use_temp_batch, bool &is_batch_accepted,
-		       bool &is_batch_taken, load_status &status)
+  session::load_batch (cubthread::entry &thread_ref, std::unique_ptr<batch> &batch, bool use_temp_batch,
+		       bool &is_batch_accepted, load_status &status)
   {
-    is_batch_taken = false;
-
     if (is_failed ())
       {
 	return ER_FAILED;
@@ -615,8 +613,7 @@ namespace cubload
 	update_atomic_value_with_max (m_max_batch_id, batch->get_id ());
 
 	// the task owns the batch from now on
-	task = new load_task (*batch, *this, *thread_ref.conn_entry);
-	is_batch_taken = true;
+	task = new load_task (*batch.release (), *this, *thread_ref.conn_entry);
       }
     auto pred = [&] () -> bool
     {
